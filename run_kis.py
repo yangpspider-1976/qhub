@@ -634,8 +634,8 @@ def trader_loop(cfg: dict):
                 if is_kr and not cfg.get("is_paper", True):
                     cands = api.get_vol_surge_kr()
                 else:
-                    # 모의투자 or 미국: 종목 리스트 직접 조회
-                    raw = get_active_stocks(cfg, market)
+                    # 모의투자 or 미국: 최신 선택 종목 반영을 위해 설정 재로드
+                    raw = get_active_stocks(load_cfg(), market)
                     cands = []
                     for code, name in raw:
                         if code in TRADE_STATE["positions"] or code in watchlist:
@@ -976,6 +976,14 @@ nav{background:var(--bg2);border-bottom:1px solid var(--border);
   padding:12px 18px;margin-bottom:14px;flex-wrap:wrap;gap:10px}
 .sel-names{font-size:12px;color:var(--muted);flex:1}
 .sel-names b{color:var(--text)}
+
+.sort-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+.sort-bar span{font-size:11px;color:var(--muted);font-weight:700;letter-spacing:.04em;margin-right:2px}
+.sort-btn{padding:4px 11px;border-radius:5px;border:1px solid var(--border2);
+  background:transparent;color:var(--muted);font-size:11px;font-weight:600;cursor:pointer;transition:all .15s}
+.sort-btn:hover{border-color:var(--blue);color:var(--blue)}
+.sort-btn.on{background:var(--blue);border-color:var(--blue);color:#fff}
+.sort-btn.dir{min-width:68px;text-align:center}
 .spin{display:inline-block;animation:spin 1s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 .step{background:var(--bg3);border:1px solid var(--border);border-radius:var(--radius);padding:14px}
@@ -1088,6 +1096,14 @@ nav{background:var(--bg2);border-bottom:1px solid var(--border);
       <button class="btn btn-ghost" id="btn-refresh" onclick="loadRecommend(true)" style="font-size:12px;padding:6px 14px">
         🔄 새로고침
       </button>
+    </div>
+    <div class="sort-bar">
+      <span>정렬</span>
+      <button class="sort-btn on" id="sb-score"     onclick="setSortBy('score')">추천점수</button>
+      <button class="sort-btn"    id="sb-change_pct" onclick="setSortBy('change_pct')">등락률</button>
+      <button class="sort-btn"    id="sb-volume"     onclick="setSortBy('volume')">거래량</button>
+      <button class="sort-btn"    id="sb-price"      onclick="setSortBy('price')">주가</button>
+      <button class="sort-btn dir" id="sb-dir"       onclick="toggleSortDir()">▼ 높은순</button>
     </div>
     <div id="rec-status" style="text-align:center;padding:20px;color:var(--muted);font-size:13px">
       로딩 중...
@@ -1648,9 +1664,14 @@ async function loadRecommend(force=false){
 
 function renderRecGrid(){
   const grid = document.getElementById('rec-grid');
-  const maxScore = _recItems.length ? Math.max(..._recItems.map(x=>x.score),1) : 1;
+  // 선택된 필드로 정렬
+  const sorted = [..._recItems].sort((a,b)=>{
+    const va = a[_sortBy]||0, vb = b[_sortBy]||0;
+    return _sortDir==='desc' ? vb-va : va-vb;
+  });
+  const maxScore = sorted.length ? Math.max(...sorted.map(x=>x.score),1) : 1;
   const selCodes = new Set(_selStocks.map(x=>x.code));
-  grid.innerHTML = _recItems.slice(0,18).map((it,i)=>{
+  grid.innerHTML = sorted.slice(0,18).map((it,i)=>{
     const isSel = selCodes.has(it.code);
     const chg   = it.change_pct||0;
     const chgCls= chg>0?'cg':chg<0?'cr':'ct';
@@ -1720,6 +1741,33 @@ async function loadSelectedStocks(){
     _selStocks = c[key]||[];
     updateSelSummary();
   }catch(e){ console.warn('loadSelectedStocks 오류:', e); }
+}
+
+// ── 종목 추천 정렬 ────────────────────────────────────────────────
+let _sortBy  = 'score';
+let _sortDir = 'desc';
+
+const _sortFields = {
+  score     : '추천점수',
+  change_pct: '등락률',
+  volume    : '거래량',
+  price     : '주가',
+};
+
+function setSortBy(field){
+  _sortBy = field;
+  Object.keys(_sortFields).forEach(k=>{
+    const el = document.getElementById('sb-'+k);
+    if(el) el.classList.toggle('on', k===field);
+  });
+  renderRecGrid();
+}
+
+function toggleSortDir(){
+  _sortDir = _sortDir==='desc' ? 'asc' : 'desc';
+  const btn = document.getElementById('sb-dir');
+  if(btn) btn.textContent = _sortDir==='desc' ? '▼ 높은순' : '▲ 낮은순';
+  renderRecGrid();
 }
 
 // ── 전역 설정 캐시 ───────────────────────────────────────────────
@@ -1890,12 +1938,15 @@ class Handler(BaseHTTPRequestHandler):
             if not data.get("account_no"):
                 self.send_json({"ok": False, "error": "계좌번호를 입력해주세요"}); return
 
-            save_cfg(data)
+            # 저장된 선택 종목을 유지하면서 UI 설정값으로 병합
+            saved  = load_cfg()
+            merged = {**saved, **data}   # UI 값 우선, 선택 종목은 saved에서 유지
+            save_cfg(merged)
             TRADE_STATE.update({
                 "running":True, "daily_pnl":0.0, "trade_count":0,
-                "positions":{}, "log":[], "market": data.get("market","KR"),
+                "positions":{}, "log":[], "market": merged.get("market","KR"),
             })
-            _trader_thread = threading.Thread(target=trader_loop, args=(data,), daemon=True)
+            _trader_thread = threading.Thread(target=trader_loop, args=(merged,), daemon=True)
             _trader_thread.start()
             self.send_json({"ok": True})
 
