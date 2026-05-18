@@ -496,6 +496,33 @@ def push_log(msg: str, lv: str = "INFO"):
 
 
 # ══════════════════════════════════════════════════════════════════
+# 장 운영 시간 체크
+# ══════════════════════════════════════════════════════════════════
+def is_market_open(market: str) -> tuple[bool, str]:
+    """(운영중 여부, 안내 메시지) 반환. 로컬 시스템 시각 기준(KST 가정)."""
+    now     = datetime.now()
+    weekday = now.weekday()   # 0=월, 5=토, 6=일
+    t       = now.hour * 100 + now.minute   # 예: 09:05 → 905
+
+    if weekday >= 5:
+        return False, "주말 — 장 마감"
+
+    if market == "KR":
+        # 정규장 09:00 ~ 15:30
+        if 900 <= t <= 1530:
+            return True, ""
+        if t < 900:
+            return False, f"장 시작 전 (09:00 개장) — {9*60 - (now.hour*60+now.minute)}분 후"
+        return False, f"장 마감 (15:30 종료, 내일 09:00 개장)"
+    else:  # US — 뉴욕 기준 09:30~16:00 EST = 한국 23:30~06:00(익일)
+        if t >= 2330 or t <= 600:
+            return True, ""
+        if t < 2330:
+            return False, f"미국 장 시작 전 (23:30 개장 KST)"
+        return False, f"미국 장 마감 (06:00 KST 종료)"
+
+
+# ══════════════════════════════════════════════════════════════════
 # 텔레그램 알림
 # ══════════════════════════════════════════════════════════════════
 def tg_send(msg: str, cfg: dict):
@@ -626,61 +653,79 @@ def trader_loop(cfg: dict):
 
         # ── 종목 스캔 (40초마다) ────────────────────────────────────
         if scan_n % 20 == 1:
-            push_log(f"📡 {sym} 종목 스캔 중... ({scan_n//20+1}회차)", "SCAN")
-            TRADE_STATE["status_msg"] = f"📡 종목 스캔 중... ({scan_n//20+1}회차)"
-            try:
-                # 국내 실전: 거래량 급등 순위 API 사용
-                # 국내 모의 / 미국: 설정 종목 리스트를 현재가 조회로 직접 스캔
-                if is_kr and not cfg.get("is_paper", True):
-                    cands = api.get_vol_surge_kr()
-                else:
-                    # 모의투자 or 미국: 최신 선택 종목 반영을 위해 설정 재로드
-                    raw = get_active_stocks(load_cfg(), market)
-                    cands = []
-                    for code, name in raw:
+            open_flag, closed_msg = is_market_open(market)
+            if not open_flag:
+                # 장 마감 시간: 1회만 알리고 대기
+                if scan_n == 1 or scan_n % 300 == 1:   # 최초 or 10분마다
+                    push_log(f"⏸ {sym} 장 외 시간 — {closed_msg}", "INFO")
+                TRADE_STATE["status_msg"] = f"⏸ {closed_msg}"
+            else:
+                round_n = scan_n // 20 + 1
+                push_log(f"📡 {sym} 종목 스캔 중... ({round_n}회차)", "SCAN")
+                TRADE_STATE["status_msg"] = f"📡 종목 스캔 중... ({round_n}회차)"
+                try:
+                    # 국내 실전: 거래량 급등 순위 API 사용
+                    # 국내 모의 / 미국: 설정 종목 리스트를 현재가 조회로 직접 스캔
+                    if is_kr and not cfg.get("is_paper", True):
+                        cands = api.get_vol_surge_kr()
+                    else:
+                        # 모의투자 or 미국: 최신 선택 종목 반영을 위해 설정 재로드
+                        raw = get_active_stocks(load_cfg(), market)
+                        cands = []
+                        for code, name in raw:
+                            if code in TRADE_STATE["positions"] or code in watchlist:
+                                continue
+                            if fail_count.get(code, 0) >= 3:
+                                continue
+                            try:
+                                info = api.get_price_kr(code) if is_kr else api.get_price_us(code)
+                                fail_count[code] = 0
+                                cands.append({
+                                    "code"      : code,
+                                    "name"      : name,
+                                    "price"     : info["price"],
+                                    "change_pct": info["change_pct"],
+                                    "volume"    : info["volume"],
+                                })
+                            except Exception as e:
+                                if "tokenP" not in str(e) and "토큰" not in str(e):
+                                    fail_count[code] = fail_count.get(code, 0) + 1
+                                    if fail_count[code] == 3:
+                                        push_log(f"⏭ [{name}] 서버 오류 반복 → 당일 스킵", "WARN")
+                                continue
+
+                    # ── 스캔 결과 요약 로그 ──────────────────────────────
+                    matched = [s for s in cands if s.get("change_pct", 0) >= cfg["price_pct"]]
+                    if cands:
+                        top = sorted(cands, key=lambda x: x.get("change_pct", 0), reverse=True)[:3]
+                        top_str = "  ".join(f"[{s['name']} {s['change_pct']:+.1f}%]" for s in top)
+                        push_log(
+                            f"📊 스캔 {len(cands)}개 조회 / {len(matched)}개 조건 충족 "
+                            f"(변동 ≥{cfg['price_pct']}%)  {top_str}",
+                            "SCAN"
+                        )
+                    else:
+                        push_log(f"📊 스캔 결과: 조회된 종목 없음 (오류 또는 전종목 스킵)", "WARN")
+
+                    for s in cands:
+                        code = s["code"]
                         if code in TRADE_STATE["positions"] or code in watchlist:
                             continue
-                        if fail_count.get(code, 0) >= 3:
-                            continue   # 당일 오류 3회 이상 종목은 스킵
-                        try:
-                            info = api.get_price_kr(code) if is_kr else api.get_price_us(code)
-                            fail_count[code] = 0   # 성공 시 초기화
-                            cands.append({
-                                "code"      : code,
-                                "name"      : name,
-                                "price"     : info["price"],
-                                "change_pct": info["change_pct"],
-                                "volume"    : info["volume"],
-                            })
-                        except Exception as e:
-                            # 토큰 오류는 종목 문제가 아니므로 fail_count 제외
-                            if "tokenP" not in str(e) and "토큰" not in str(e):
-                                fail_count[code] = fail_count.get(code, 0) + 1
-                                if fail_count[code] == 3:
-                                    push_log(f"⏭ [{name}] 서버 오류 반복 → 당일 스킵", "WARN")
-                            continue
-
-                for s in cands:
-                    code = s["code"]
-                    if code in TRADE_STATE["positions"] or code in watchlist:
-                        continue
-                    if len(TRADE_STATE["positions"]) >= cfg["max_pos"]:
-                        break
-
-                    # 매수 신호: 변동률 기준
-                    if s.get("change_pct", 0) >= cfg["price_pct"] and s.get("price", 0) > 0:
-                        watchlist[code] = {
-                            "name"      : s["name"],
-                            "start"     : time.time(),
-                            "low_price" : s["price"],
-                            "end"       : time.time() + 30 * 60,
-                        }
-                        pr = f"{cur_sym}{s['price']:,}" if is_kr else f"{cur_sym}{s['price']:.2f}"
-                        push_log(f"👀 감시 시작 [{s['name']}] {pr} (변동 {s['change_pct']:+.2f}%)", "INFO")
-            except Exception as e:
-                push_log(f"스캔 오류: {e}", "WARN")
-            finally:
-                TRADE_STATE["status_msg"] = ""
+                        if len(TRADE_STATE["positions"]) >= cfg["max_pos"]:
+                            break
+                        if s.get("change_pct", 0) >= cfg["price_pct"] and s.get("price", 0) > 0:
+                            watchlist[code] = {
+                                "name"      : s["name"],
+                                "start"     : time.time(),
+                                "low_price" : s["price"],
+                                "end"       : time.time() + 30 * 60,
+                            }
+                            pr = f"{cur_sym}{s['price']:,}" if is_kr else f"{cur_sym}{s['price']:.2f}"
+                            push_log(f"👀 감시 시작 [{s['name']}] {pr} (변동 {s['change_pct']:+.2f}%)", "INFO")
+                except Exception as e:
+                    push_log(f"스캔 오류: {e}", "WARN")
+                finally:
+                    TRADE_STATE["status_msg"] = ""
 
         # ── 감시 리스트 → 매수 실행 ────────────────────────────────
         for code in list(watchlist.keys()):
