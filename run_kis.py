@@ -135,6 +135,8 @@ class KisAPI:
             # 만료 1시간 전에 갱신
             self._token_exp = datetime.now() + timedelta(seconds=d.get("expires_in", 86400) - 3600)
             push_log("🔑 KIS 토큰 발급 완료", "INFO")
+            # 토큰 복구 시 종목별 오류 카운트 초기화 신호 전달
+            TRADE_STATE["_token_ok_ts"] = time.time()
             TRADE_STATE["token"]     = self._token[:20] + "..."
             TRADE_STATE["token_exp"] = self._token_exp.strftime("%H:%M")
 
@@ -587,15 +589,18 @@ def trader_loop(cfg: dict):
         TRADE_STATE["balance"] = bal
         push_log(f"잔고: {cur_sym}{bal:,.0f}" if is_kr else f"잔고: {cur_sym}{bal:,.2f}", "INFO")
     except Exception as e:
-        push_log(f"잔고 조회 실패: {e}", "WARN")
+        # 토큰 오류는 _ensure_token에서 이미 ERR 로그를 남겼으므로 중복 출력 방지
+        if "tokenP" not in str(e) and "토큰" not in str(e):
+            push_log(f"잔고 조회 실패: {e}", "WARN")
         TRADE_STATE["balance"] = 1_000_000 if is_kr else 10_000
     TRADE_STATE["status_msg"] = ""
 
-    scan_n       = 0
-    last_balance = time.time()
-    stocks       = KR_STOCKS if is_kr else US_STOCKS
-    watchlist    = {}   # code → {name, start, low_price, end}
-    fail_count   = {}   # code → 연속 오류 횟수 (3회 이상이면 당일 스킵)
+    scan_n          = 0
+    last_balance    = time.time()
+    last_token_ok   = TRADE_STATE.get("_token_ok_ts", 0)
+    stocks          = KR_STOCKS if is_kr else US_STOCKS
+    watchlist       = {}   # code → {name, start, low_price, end}
+    fail_count      = {}   # code → 연속 오류 횟수 (3회 이상이면 당일 스킵)
     tp  = cfg["tp_pct"]
     sl  = cfg["sl_pct"]
     dloss = cfg["dloss_pct"]
@@ -603,6 +608,13 @@ def trader_loop(cfg: dict):
     while TRADE_STATE["running"]:
         now = datetime.now()
         scan_n += 1
+
+        # ── 토큰 복구 시 fail_count 초기화 ────────────────────────────
+        cur_token_ok = TRADE_STATE.get("_token_ok_ts", 0)
+        if cur_token_ok != last_token_ok:
+            fail_count.clear()
+            last_token_ok = cur_token_ok
+            push_log("🔄 토큰 복구 — 종목 오류 카운트 초기화", "INFO")
 
         # ── 1분마다 잔고 갱신 ──────────────────────────────────────
         if time.time() - last_balance > 60:
@@ -640,10 +652,12 @@ def trader_loop(cfg: dict):
                                 "change_pct": info["change_pct"],
                                 "volume"    : info["volume"],
                             })
-                        except Exception:
-                            fail_count[code] = fail_count.get(code, 0) + 1
-                            if fail_count[code] == 3:
-                                push_log(f"⏭ [{name}] 서버 오류 반복 → 당일 스킵", "WARN")
+                        except Exception as e:
+                            # 토큰 오류는 종목 문제가 아니므로 fail_count 제외
+                            if "tokenP" not in str(e) and "토큰" not in str(e):
+                                fail_count[code] = fail_count.get(code, 0) + 1
+                                if fail_count[code] == 3:
+                                    push_log(f"⏭ [{name}] 서버 오류 반복 → 당일 스킵", "WARN")
                             continue
 
                 for s in cands:
@@ -712,11 +726,12 @@ def trader_loop(cfg: dict):
                         push_log(f"매수 주문 실패 [{code}]: {e}", "ERR")
 
                     del watchlist[code]
-            except Exception:
-                fail_count[code] = fail_count.get(code, 0) + 1
-                if fail_count.get(code, 0) >= 5:
-                    push_log(f"⏭ [{w['name']}] 반복 오류 → 감시 해제", "WARN")
-                    watchlist.pop(code, None)
+            except Exception as e:
+                if "tokenP" not in str(e) and "토큰" not in str(e):
+                    fail_count[code] = fail_count.get(code, 0) + 1
+                    if fail_count.get(code, 0) >= 5:
+                        push_log(f"⏭ [{w['name']}] 반복 오류 → 감시 해제", "WARN")
+                        watchlist.pop(code, None)
 
         # ── 포지션 모니터링 → 익절/손절 ───────────────────────────
         for code in list(TRADE_STATE["positions"].keys()):
