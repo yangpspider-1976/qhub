@@ -97,29 +97,41 @@ class KisAPI:
         self.appsecret  = appsecret
         self.account_no = account_no
         self.account_cd = account_cd
-        self.is_paper   = is_paper
-        self.base       = self.PAPER_BASE if is_paper else self.REAL_BASE
-        self._token     = ""
-        self._token_exp = datetime.min
-        self._lock      = threading.Lock()
+        self.is_paper       = is_paper
+        self.base           = self.PAPER_BASE if is_paper else self.REAL_BASE
+        self._token         = ""
+        self._token_exp     = datetime.min
+        self._token_fail_at = datetime.min   # 마지막 토큰 실패 시각
+        self._lock          = threading.Lock()
 
     # ── 인증 ─────────────────────────────────────────────────────
     def _ensure_token(self):
         with self._lock:
             if datetime.now() < self._token_exp:
                 return
-            r = requests.post(
-                f"{self.base}/oauth2/tokenP",
-                json={
-                    "grant_type": "client_credentials",
-                    "appkey"    : self.appkey,
-                    "appsecret" : self.appsecret,
-                },
-                timeout=10,
-            )
-            r.raise_for_status()
+            # 실패 후 2분간 재시도 방지 — 매 종목 호출마다 403 폭발 방지
+            if (datetime.now() - self._token_fail_at).total_seconds() < 120:
+                raise RuntimeError("🔑 API 토큰 발급 실패 상태 (2분 후 재시도)")
+            try:
+                r = requests.post(
+                    f"{self.base}/oauth2/tokenP",
+                    json={
+                        "grant_type": "client_credentials",
+                        "appkey"    : self.appkey,
+                        "appsecret" : self.appsecret,
+                    },
+                    timeout=10,
+                )
+                r.raise_for_status()
+            except Exception as e:
+                self._token_fail_at = datetime.now()
+                mode = "모의투자" if self.is_paper else "실전투자"
+                push_log(f"🔑 토큰 발급 실패 ({mode}): {e}", "ERR")
+                push_log("⚠️ API 설정 탭에서 AppKey/AppSecret 및 투자 모드를 확인하세요", "ERR")
+                raise
             d = r.json()
-            self._token     = d["access_token"]
+            self._token         = d["access_token"]
+            self._token_fail_at = datetime.min   # 성공 시 초기화
             # 만료 1시간 전에 갱신
             self._token_exp = datetime.now() + timedelta(seconds=d.get("expires_in", 86400) - 3600)
             push_log("🔑 KIS 토큰 발급 완료", "INFO")
@@ -1740,8 +1752,9 @@ async function tick(){
     const isKr = mkt==='KR', sym = isKr?'₩':'$';
     const pnl = d.daily_pnl||0, bal = d.balance||0;
     const g = id => document.getElementById(id);
-    // 손익
-    const pnlStr = (pnl>=0?'+':'-')+(isKr?sym+Math.round(Math.abs(pnl)).toLocaleString():sym+Math.abs(pnl).toFixed(2));
+    // 손익 (pnl=0이면 부호 없이 표시)
+    const absPnl = isKr ? sym+Math.round(Math.abs(pnl)).toLocaleString() : sym+Math.abs(pnl).toFixed(2);
+    const pnlStr = pnl > 0 ? '+'+absPnl : pnl < 0 ? '-'+absPnl : absPnl;
     if(g('d-pnl')){ g('d-pnl').textContent=pnlStr; g('d-pnl').className='stat-val '+(pnl>0?'cg':pnl<0?'cr':'ct'); }
     if(g('d-pos'))    g('d-pos').textContent    = Object.keys(d.positions||{}).length;
     if(g('d-trades')) g('d-trades').textContent = d.trade_count||0;
