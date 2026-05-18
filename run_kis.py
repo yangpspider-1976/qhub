@@ -31,6 +31,7 @@ TRADE_STATE = {
     "log"         : [],
     "token"       : None,
     "token_exp"   : None,
+    "status_msg"  : "",        # UI 표시용 현재 상태 메시지
 }
 _trader_thread = None
 
@@ -551,6 +552,7 @@ def trader_loop(cfg: dict):
     sym     = "🇰🇷" if is_kr else "🇺🇸"
     cur_sym = "₩" if is_kr else "$"
 
+    TRADE_STATE["status_msg"] = "🔑 API 토큰 발급 중..."
     try:
         api = KisAPI(
             cfg["appkey"], cfg["appsecret"],
@@ -560,12 +562,14 @@ def trader_loop(cfg: dict):
     except Exception as e:
         push_log(f"API 초기화 실패: {e}", "ERR")
         TRADE_STATE["running"] = False
+        TRADE_STATE["status_msg"] = ""
         return
 
     push_log(f"✅ {sym} 자동매매 시작 ({'모의투자' if cfg['is_paper'] else '실전'})", "INFO")
     push_log(f"계좌: {cfg['account_no']} | 익절 +{cfg['tp_pct']}% / 손절 -{cfg['sl_pct']}%", "INFO")
 
     # 잔고 초기 조회
+    TRADE_STATE["status_msg"] = "💰 잔고 조회 중..."
     try:
         bal = api.get_balance_kr() if is_kr else api.get_balance_us()
         TRADE_STATE["balance"] = bal
@@ -573,6 +577,7 @@ def trader_loop(cfg: dict):
     except Exception as e:
         push_log(f"잔고 조회 실패: {e}", "WARN")
         TRADE_STATE["balance"] = 1_000_000 if is_kr else 10_000
+    TRADE_STATE["status_msg"] = ""
 
     scan_n       = 0
     last_balance = time.time()
@@ -598,6 +603,7 @@ def trader_loop(cfg: dict):
         # ── 종목 스캔 (40초마다) ────────────────────────────────────
         if scan_n % 20 == 1:
             push_log(f"📡 {sym} 종목 스캔 중... ({scan_n//20+1}회차)", "SCAN")
+            TRADE_STATE["status_msg"] = f"📡 종목 스캔 중... ({scan_n//20+1}회차)"
             try:
                 # 국내 실전: 거래량 급등 순위 API 사용
                 # 국내 모의 / 미국: 설정 종목 리스트를 현재가 조회로 직접 스캔
@@ -647,6 +653,8 @@ def trader_loop(cfg: dict):
                         push_log(f"👀 감시 시작 [{s['name']}] {pr} (변동 {s['change_pct']:+.2f}%)", "INFO")
             except Exception as e:
                 push_log(f"스캔 오류: {e}", "WARN")
+            finally:
+                TRADE_STATE["status_msg"] = ""
 
         # ── 감시 리스트 → 매수 실행 ────────────────────────────────
         for code in list(watchlist.keys()):
@@ -764,6 +772,7 @@ def trader_loop(cfg: dict):
         time.sleep(2)
 
     TRADE_STATE["running"] = False
+    TRADE_STATE["status_msg"] = ""
     push_log("⏹ 자동매매 종료", "INFO")
 
 
@@ -954,6 +963,18 @@ nav{background:var(--bg2);border-bottom:1px solid var(--border);
 #toast.ok{border-left:3px solid var(--green)}
 #toast.err{border-left:3px solid var(--red2);color:var(--red2)}
 
+#init-overlay{position:fixed;inset:0;background:var(--bg);display:flex;flex-direction:column;
+  align-items:center;justify-content:center;z-index:9998;gap:16px;
+  transition:opacity .5s ease}
+#init-overlay.done{opacity:0;pointer-events:none}
+.init-spinner{width:38px;height:38px;border:3px solid var(--border2);
+  border-top-color:var(--blue);border-radius:50%;animation:spin .8s linear infinite}
+.init-txt{color:var(--muted);font-size:13px;letter-spacing:.02em}
+
+.scan-badge{display:inline-flex;align-items:center;gap:5px;
+  background:rgba(79,143,255,.12);border:1px solid rgba(79,143,255,.25);
+  border-radius:20px;padding:3px 10px;font-size:11px;color:var(--blue)}
+
 @media(max-width:720px){
   .stats,.step-grid{grid-template-columns:1fr 1fr}
   .form-grid,.strat-grid{grid-template-columns:1fr}
@@ -962,6 +983,10 @@ nav{background:var(--bg2);border-bottom:1px solid var(--border);
 </style>
 </head>
 <body>
+<div id="init-overlay">
+  <div class="init-spinner"></div>
+  <div class="init-txt" id="init-msg">서버에 연결 중...</div>
+</div>
 <div class="shell">
 
 <header>
@@ -995,7 +1020,10 @@ nav{background:var(--bg2);border-bottom:1px solid var(--border);
       모드: <b id="d-mode">-</b> &nbsp;|&nbsp;
       익절 <b id="d-tp" style="color:var(--green)">-</b> / 손절 <b id="d-sl" style="color:var(--red2)">-</b>
     </div>
-    <div style="display:flex;gap:8px">
+    <div style="display:flex;align-items:center;gap:8px">
+      <span id="status-badge" class="scan-badge" style="display:none">
+        <span class="spin">⟳</span><span id="status-txt"></span>
+      </span>
       <button class="btn btn-blue" id="btn-start" onclick="startBot()">▶ 시작</button>
       <button class="btn btn-red"  id="btn-stop"  onclick="stopBot()" disabled>⏹ 중단</button>
     </div>
@@ -1607,17 +1635,17 @@ function renderRecGrid(){
       :(it.volume||0).toLocaleString()+'주';
     const barW = Math.min(100,Math.round((it.score/maxScore)*100));
     const medal = i===0?'🥇':i===1?'🥈':i===2?'🥉':'#'+(i+1);
-    return \`<div class="rec-card \${isSel?'sel':''}" onclick="toggleRec('\${it.code}','\${it.name.replace(/'/g,"\\'")}')">
-      <div class="rec-rank">\${medal}</div>
-      <div class="rec-cb">\${isSel?'✓':''}</div>
-      <div class="rec-name">\${it.name}</div>
-      <div class="rec-code">\${it.code}</div>
-      <div class="rec-price">\${priceStr}</div>
-      <div class="rec-change \${chgCls}">\${chg>=0?'+':''}\${chg.toFixed(2)}%</div>
-      <div class="rec-reason">\${it.reason||''}</div>
-      <div style="font-size:10px;color:var(--hint);margin-top:6px">거래량: \${volStr}</div>
-      <div class="rec-bar"><div class="rec-bar-fill" style="width:\${barW}%"></div></div>
-    </div>\`;
+    return `<div class="rec-card ${isSel?'sel':''}" onclick="toggleRec('${it.code}','${it.name.replace(/'/g,"\\'")}')">
+      <div class="rec-rank">${medal}</div>
+      <div class="rec-cb">${isSel?'✓':''}</div>
+      <div class="rec-name">${it.name}</div>
+      <div class="rec-code">${it.code}</div>
+      <div class="rec-price">${priceStr}</div>
+      <div class="rec-change ${chgCls}">${chg>=0?'+':''}${chg.toFixed(2)}%</div>
+      <div class="rec-reason">${it.reason||''}</div>
+      <div style="font-size:10px;color:var(--hint);margin-top:6px">거래량: ${volStr}</div>
+      <div class="rec-bar"><div class="rec-bar-fill" style="width:${barW}%"></div></div>
+    </div>`;
   }).join('');
 }
 
@@ -1669,6 +1697,14 @@ async function loadSelectedStocks(){
 
 // ── 전역 설정 캐시 ───────────────────────────────────────────────
 let _lastCfg = null;
+let _initialized = false;
+
+function _hideOverlay(){
+  if(_initialized) return;
+  _initialized = true;
+  const ov = document.getElementById('init-overlay');
+  if(ov){ ov.classList.add('done'); setTimeout(()=>ov.remove(), 600); }
+}
 
 // ── 핵심 갱신 함수 (매 2초마다 호출) ─────────────────────────────
 async function tick(){
@@ -1723,6 +1759,15 @@ async function tick(){
     if(pill){ pill.className='pill '+(running?'on':'off'); }
     const pillTxt = g('pill-txt');
     if(pillTxt) pillTxt.textContent = running?'매매 중':'대기 중';
+    // 상태 배지
+    const sb = g('status-badge'), st = g('status-txt');
+    if(sb && st){
+      const msg = d.status_msg||'';
+      sb.style.display = msg ? 'inline-flex' : 'none';
+      st.textContent = msg;
+    }
+    // 초기 로딩 오버레이 제거
+    _hideOverlay();
   }catch(e){ console.warn('상태 갱신 오류:', e); }
 }
 
@@ -1730,6 +1775,18 @@ async function tick(){
 window.addEventListener('DOMContentLoaded', ()=>{
   // 전략 카드 렌더
   try{ renderStrats(); }catch(e){}
+
+  // 설정 UI 선적용 (슬라이더/필드 초기값)
+  applyToUI().catch(()=>{});
+
+  // 오버레이 메시지 순차 업데이트 — 연결이 느릴 때 사용자에게 안내
+  const msgs = ['서버에 연결 중...','설정 불러오는 중...','UI 초기화 중...'];
+  let mi = 0;
+  const msgTimer = setInterval(()=>{
+    if(_initialized){ clearInterval(msgTimer); return; }
+    const el = document.getElementById('init-msg');
+    if(el && mi < msgs.length - 1) el.textContent = msgs[++mi];
+  }, 800);
 
   // 첫 tick 즉시 실행
   tick();
