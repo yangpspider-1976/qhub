@@ -220,10 +220,17 @@ class KisAPI:
         "default": "NAS",  # 나스닥
     }
 
+    # 거래소 맵 — US_POOL 및 주요 NYSE 종목 포함
+    _NYSE_CODES = {
+        "PLTR","CRM","ORCL","SHOP","SQ","UBER","SNAP","RBLX","U",
+        "BRK","JPM","BAC","WMT","XOM","CVX","JNJ","PG","MA","V",
+        "KO","DIS","GS","MS","C","T","VZ","IBM","GE","F","GM",
+        "BA","CAT","MMM","HD","MCD","NKE","PFE","MRK","ABT","UNH",
+    }
+
     def _excd(self, code: str) -> str:
-        # NYSE 대표 종목
-        nyse = {"BRK","JPM","BAC","WMT","XOM","CVX","JNJ","PG","MA","V"}
-        return "NYS" if code[:3] in nyse else "NAS"
+        """종목코드로 거래소 코드 반환 (NAS / NYS)"""
+        return "NYS" if code.upper() in self._NYSE_CODES else "NAS"
 
     def get_price_us(self, code: str) -> dict:
         d = self._get(
@@ -498,6 +505,16 @@ def push_log(msg: str, lv: str = "INFO"):
 # ══════════════════════════════════════════════════════════════════
 # 장 운영 시간 체크
 # ══════════════════════════════════════════════════════════════════
+def _us_dst(date: datetime) -> bool:
+    """미국 DST(EDT) 적용 여부 — 3월 둘째 일요일 ~ 11월 첫째 일요일"""
+    yr = date.year
+    mar8  = datetime(yr, 3, 8)
+    dst_s = mar8  + timedelta(days=(6 - mar8.weekday())  % 7)
+    nov1  = datetime(yr, 11, 1)
+    dst_e = nov1  + timedelta(days=(6 - nov1.weekday())  % 7)
+    return dst_s.date() <= date.date() < dst_e.date()
+
+
 def is_market_open(market: str) -> tuple[bool, str]:
     """(운영중 여부, 안내 메시지) 반환. 로컬 시스템 시각 기준(KST 가정)."""
     now     = datetime.now()
@@ -514,12 +531,14 @@ def is_market_open(market: str) -> tuple[bool, str]:
         if t < 900:
             return False, f"장 시작 전 (09:00 개장) — {9*60 - (now.hour*60+now.minute)}분 후"
         return False, f"장 마감 (15:30 종료, 내일 09:00 개장)"
-    else:  # US — 뉴욕 기준 09:30~16:00 EST = 한국 23:30~06:00(익일)
-        if t >= 2330 or t <= 600:
+    else:
+        # 뉴욕 09:30 개장 = KST 22:30 (EDT·하절기) / 23:30 (EST·동절기)
+        is_edt   = _us_dst(now)
+        open_t   = 2230 if is_edt else 2330
+        open_str = "22:30" if is_edt else "23:30"
+        if t >= open_t or t <= 600:
             return True, ""
-        if t < 2330:
-            return False, f"미국 장 시작 전 (23:30 개장 KST)"
-        return False, f"미국 장 마감 (06:00 KST 종료)"
+        return False, f"미국 장 시작 전 ({open_str} 개장 KST, {'EDT' if is_edt else 'EST'})"
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -746,7 +765,7 @@ def trader_loop(cfg: dict):
 
                     bal    = TRADE_STATE["balance"]
                     budget = bal * cfg["budget_pct"] / 100
-                    qty    = max(1, int(budget / buy_price)) if is_kr else max(1, round(budget / buy_price, 2))
+                    qty    = max(1, int(budget / buy_price))
 
                     bp_str = f"{cur_sym}{int(buy_price):,}" if is_kr else f"{cur_sym}{float(buy_price):.2f}"
                     push_log(f"🛒 매수 시도 [{w['name']}] {bp_str} × {qty}", "BUY")
@@ -754,7 +773,7 @@ def trader_loop(cfg: dict):
                         if is_kr:
                             api.order_kr(code, int(qty), int(buy_price), "buy")
                         else:
-                            api.order_us(code, max(1, int(qty)), round(float(buy_price), 2), "buy")
+                            api.order_us(code, qty, round(float(buy_price), 2), "buy")
 
                         TRADE_STATE["positions"][code] = {
                             "name"      : w["name"],
