@@ -628,6 +628,8 @@ def trader_loop(cfg: dict):
     push_log(f"✅ {sym} 자동매매 시작 ({'모의투자' if cfg['is_paper'] else '실전'})", "INFO")
     push_log(f"계좌: {cfg['account_no']} | 익절 +{cfg['tp_pct']}% / 손절 -{cfg['sl_pct']}%", "INFO")
 
+    price_err_count: dict = {}   # code → 연속 시세 오류 횟수 (로그 스팸 방지)
+
     # 잔고 초기 조회
     TRADE_STATE["status_msg"] = "💰 잔고 조회 중..."
     try:
@@ -851,7 +853,13 @@ def trader_loop(cfg: dict):
                         push_log(f"매도 주문 실패 [{code}]: {e}", "ERR")
 
             except Exception as e:
-                push_log(f"시세 조회 오류 [{code}]: {e}", "WARN")
+                cnt = price_err_count.get(code, 0) + 1
+                price_err_count[code] = cnt
+                # 첫 번째와 10회마다만 출력 (2초 간격이면 20초에 1회)
+                if cnt == 1 or cnt % 10 == 0:
+                    push_log(f"시세 조회 오류 [{code}] ({cnt}회 연속): {e}", "WARN")
+            else:
+                price_err_count.pop(code, None)  # 성공 시 카운터 초기화
 
         # ── 일일 손실 한도 ─────────────────────────────────────────
         bal = TRADE_STATE["balance"]
